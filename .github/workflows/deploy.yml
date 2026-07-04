@@ -1,0 +1,75 @@
+# .github/workflows/deploy.yml
+# Runtime: Python · FastAPI — the container listens on port 8080.
+#
+# What this does: build the image, push it to registry.alawadi.cloud over
+# OIDC, then deploy that exact image to one of your containers.
+#
+# Before the first push:
+#   1. Create this registry's push trust (see "Push setup" on this page).
+#   2. Configure container deploy trust for CONTAINER_ID below.
+#   3. Copy this file to .github/workflows/deploy.yml in your repo.
+#   4. Adjust the build variables for Python · FastAPI:
+#      - Replace app.main:app with your module path if it differs.
+#      - Expose a /healthz route so the platform can probe the app.
+#   5. Commit and push to main.
+name: Deploy
+on:
+  push:
+    branches: [main]
+
+env:
+  # Image repository for this registry. Tagged with the commit SHA below.
+  IMAGE: registry.alawadi.cloud/t-83042bd506af/api-registry
+  # OIDC audience for the registry push trust (shown in "Push setup" above).
+  PUSH_AUDIENCE: alawadi-registry:39fd2fde-8ab4-489b-b0d6-099771b9a057
+  # Path to your Dockerfile. Change if it is not at the repo root.
+  DOCKERFILE: Dockerfile
+  # Selected container target in alawadi.cloud.
+  CONTAINER_ID: 4b123bec-15c1-4eaf-9159-4b9a53ad7697
+  DEPLOY_AUDIENCE: alawadi-deploy:container:4b123bec-15c1-4eaf-9159-4b9a53ad7697
+
+permissions:
+  id-token: write # required to mint GitHub OIDC tokens
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Must match the GitHub Environment name in your push/deploy trust.
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      # No actions/setup-* step is needed: the Python · FastAPI toolchain is
+      # installed inside the Dockerfile's build stage, so CI builds the image
+      # the same way you do locally.
+
+      - name: Log in to registry.alawadi.cloud (OIDC, no static password)
+        run: |
+          TOKEN="$(curl -sSf \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$PUSH_AUDIENCE" | jq -r .value)"
+          echo "$TOKEN" | docker login registry.alawadi.cloud -u oidc --password-stdin
+
+      - name: Build & push image
+        env:
+          # GitHub-hosted Docker attaches build attestations by default; Zot rejects
+          # the extra attestation manifest unless compat mode is enabled.
+          BUILDX_NO_DEFAULT_ATTESTATIONS: 1
+        run: |
+          docker build -f "$DOCKERFILE" -t "$IMAGE:${{ github.sha }}" .
+          docker push "$IMAGE:${{ github.sha }}"
+
+      - name: Deploy to container (OIDC -> short-lived deploy token)
+        run: |
+          OIDC="$(curl -sSf \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$DEPLOY_AUDIENCE" | jq -r .value)"
+          DEPLOY_TOKEN="$(curl -sSf -X POST \
+            -H "Authorization: Bearer $OIDC" \
+            "https://api.alawadi.cloud/v1/containers/$CONTAINER_ID/deploy-token" | jq -r .token)"
+          curl -sSf -X POST \
+            -H "Authorization: Bearer $DEPLOY_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"image\":\"$IMAGE:${{ github.sha }}\"}" \
+            "https://api.alawadi.cloud/v1/containers/$CONTAINER_ID/deploy"
